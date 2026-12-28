@@ -48,6 +48,12 @@ class MainActivity : Activity() {
     private var expectingUnlock = false
     private var warnedNoLock = false
 
+    // A card tapped against the phone (app closed or open) is read at
+    // once, then routed to its saved card after the device lock opens.
+    // Secrets are never shown before unlocking.
+    @Volatile private var pendingNfcResult: NfcResult? = null
+    @Volatile private var readingNfcIntent = false
+
     // Edit-screen field references, so an NFC tap can fill them.
     private var editingId: Long? = null
     private var fName: EditText? = null
@@ -93,8 +99,20 @@ class MainActivity : Activity() {
         store = CardStore(this)
         cards = store.load()
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
+        // Opened by tapping a card: read it while it is still against
+        // the phone; routing waits for the unlock below.
+        handleNfcIntent(intent)
         showLock()
         requestUnlock()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (handleNfcIntent(intent) && !unlocked && !expectingUnlock) {
+            showLock()
+            requestUnlock()
+        }
     }
 
     override fun onResume() {
@@ -108,7 +126,7 @@ class MainActivity : Activity() {
                 openInstaller()
             } else if (pendingInstall) {
                 setUpdateStatus(
-                    "بعد ما انسمح لبطايفي بتثبيت التطبيقات. اضغط «تثبيت التحديث» واسمح له من الشاشة اللي تفتح."
+                    "بعد ما انسمح لبطايقي بتثبيت التطبيقات. اضغط «تثبيت التحديث» واسمح له من الشاشة اللي تفتح."
                 )
             }
             refreshUpdateButtons()
@@ -117,9 +135,10 @@ class MainActivity : Activity() {
         if (!unlocked && !expectingUnlock) {
             showLock()
             requestUnlock()
-        } else if (unlocked && fName != null) {
-            enableReaderMode()
         }
+        // Reader mode stays on while the app is in front, on any
+        // screen, so tapping a card jumps straight to that card.
+        enableReaderMode()
     }
 
     override fun onStop() {
@@ -151,14 +170,14 @@ class MainActivity : Activity() {
         val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!keyguard.isDeviceSecure) {
             unlocked = true
-            showList()
+            routeAfterUnlock()
             if (!warnedNoLock) {
                 warnedNoLock = true
                 AlertDialog.Builder(this)
                     .setTitle("تنبيه")
                     .setMessage(
                         "هاتفك ما بيه قفل شاشة (بصمة أو رمز)، فأي شخص يمسك " +
-                            "الهاتف يقدر يفتح بطايفي ويشوف رموز بطاقاتك. " +
+                            "الهاتف يقدر يفتح بطايقي ويشوف رموز بطاقاتك. " +
                             "فعّل قفل الشاشة من إعدادات الهاتف لحمايتها."
                     )
                     .setPositiveButton("فهمت", null)
@@ -168,11 +187,11 @@ class MainActivity : Activity() {
         }
         @Suppress("DEPRECATION")
         val intent = keyguard.createConfirmDeviceCredentialIntent(
-            "بطايفي", "أكّد هويتك بالبصمة أو رمز قفل الهاتف"
+            "بطايقي", "أكّد هويتك بالبصمة أو رمز قفل الهاتف"
         )
         if (intent == null) {
             unlocked = true
-            showList()
+            routeAfterUnlock()
             return
         }
         expectingUnlock = true
@@ -187,7 +206,7 @@ class MainActivity : Activity() {
             expectingUnlock = false
             if (resultCode == RESULT_OK) {
                 unlocked = true
-                showList()
+                routeAfterUnlock()
             } else {
                 unlocked = false
                 showLock()
@@ -200,7 +219,7 @@ class MainActivity : Activity() {
         clearEditRefs()
         val root = column()
         root.gravity = Gravity.CENTER
-        root.addView(text("بطايفي", 34f, bold = true).apply {
+        root.addView(text("بطايقي", 34f, bold = true).apply {
             gravity = Gravity.CENTER
         })
         root.addView(text("بطاقاتك مقفلة", 17f).apply {
@@ -217,11 +236,16 @@ class MainActivity : Activity() {
         screen = "list"
         currentCard = null
         clearEditRefs()
-        disableReaderMode()
         cancelPendingHide()
         val root = column()
-        root.addView(text("بطايفي", 28f, bold = true))
-        root.addView(text("بطاقاتك محفوظة مشفرة على هذا الهاتف فقط", 14f).apply {
+        root.addView(text("بطايقي", 28f, bold = true))
+        root.addView(text(
+            "بطاقاتك محفوظة مشفرة على هذا الهاتف فقط.\n" +
+                "قرّب بطاقتك من الهاتف وتطلع أرقامها ورمزها مباشرة بعد البصمة، " +
+                "حتى لو التطبيق مسدود (الشاشة لازم مفتوحة). إذا سألك الهاتف " +
+                "أي تطبيق يفتح، اختار بطايقي و«دائماً».",
+            14f
+        ).apply {
             setTextColor(Color.GRAY)
             setPadding(0, dp(2), 0, dp(14))
         })
@@ -265,12 +289,14 @@ class MainActivity : Activity() {
 
     // ---------- detail ----------
 
-    private fun showDetail(card: CardItem) {
+    private fun showDetail(card: CardItem, revealImmediately: Boolean = false) {
         screen = "detail"
         currentCard = card
         clearEditRefs()
-        disableReaderMode()
-        var revealed = false
+        // Opened by tapping the card itself: number, PIN and CVV show
+        // straight away (the device lock already opened), with the
+        // hide button and the usual auto-hide still in place.
+        var revealed = revealImmediately
 
         val root = column()
         root.addView(text(card.name.ifBlank { "بطاقة بدون اسم" }, 24f, bold = true))
@@ -322,22 +348,27 @@ class MainActivity : Activity() {
         render()
 
         var revealButton: Button? = null
-        revealButton = button("إظهار الرقم والرمز") {
+        fun scheduleHide() {
+            cancelPendingHide()
+            if (!revealed) return
+            val r = Runnable {
+                revealed = false
+                revealButton?.text = "إظهار الرقم والرمز"
+                render()
+            }
+            hideRunnable = r
+            hideHandler.postDelayed(r, REVEAL_MS)
+        }
+        revealButton = button(
+            if (revealed) "إخفاء الرقم والرمز" else "إظهار الرقم والرمز"
+        ) {
             revealed = !revealed
             revealButton?.text = if (revealed) "إخفاء الرقم والرمز" else "إظهار الرقم والرمز"
             render()
-            cancelPendingHide()
-            if (revealed) {
-                val r = Runnable {
-                    revealed = false
-                    revealButton?.text = "إظهار الرقم والرمز"
-                    render()
-                }
-                hideRunnable = r
-                hideHandler.postDelayed(r, REVEAL_MS)
-            }
+            scheduleHide()
         }
         root.addView(revealButton)
+        scheduleHide()
         root.addView(button("تعديل") { showEdit(card) })
         root.addView(button("حذف البطاقة") {
             AlertDialog.Builder(this)
@@ -357,11 +388,16 @@ class MainActivity : Activity() {
 
     // ---------- add / edit ----------
 
-    private fun showEdit(existing: CardItem?) {
+    private fun showEdit(
+        existing: CardItem?,
+        prefill: CardItem? = null,
+        statusMessage: String? = null
+    ) {
         screen = "edit"
         currentCard = existing
         cancelPendingHide()
         editingId = existing?.id
+        val initial = existing ?: prefill
         val root = column()
         root.addView(text(
             if (existing == null) "إضافة بطاقة" else "تعديل البطاقة",
@@ -387,7 +423,7 @@ class MainActivity : Activity() {
         })
         root.addView(status)
 
-        fName = field(root, "اسم البطاقة (تختاره أنت)", existing?.name ?: "",
+        fName = field(root, "اسم البطاقة (تختاره أنت)", initial?.name ?: "",
             InputType.TYPE_CLASS_TEXT)
         root.addView(text("نوع البطاقة", 15f, bold = true).apply {
             setPadding(0, dp(12), 0, dp(4))
@@ -397,26 +433,26 @@ class MainActivity : Activity() {
             this, android.R.layout.simple_spinner_item, CardItem.TYPES
         ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
         spinner.setSelection(
-            CardItem.TYPES.indexOf(existing?.type ?: CardItem.TYPE_BANK).coerceAtLeast(0)
+            CardItem.TYPES.indexOf(initial?.type ?: CardItem.TYPE_BANK).coerceAtLeast(0)
         )
         fType = spinner
         root.addView(spinner)
 
-        fNumber = field(root, "رقم البطاقة", existing?.number ?: "",
+        fNumber = field(root, "رقم البطاقة", initial?.number ?: "",
             InputType.TYPE_CLASS_NUMBER)
-        fHolder = field(root, "اسم صاحبها", existing?.holder ?: "",
+        fHolder = field(root, "اسم صاحبها", initial?.holder ?: "",
             InputType.TYPE_CLASS_TEXT)
-        fExpiry = field(root, "تاريخ الانتهاء (شهر/سنة، مثال 08/29)", existing?.expiry ?: "",
+        fExpiry = field(root, "تاريخ الانتهاء (شهر/سنة، مثال 08/29)", initial?.expiry ?: "",
             InputType.TYPE_CLASS_TEXT)
-        fPin = field(root, "الرمز PIN", existing?.pin ?: "",
+        fPin = field(root, "الرمز PIN", initial?.pin ?: "",
             InputType.TYPE_CLASS_NUMBER)
-        fCvv = field(root, "CVV (الأرقام خلف البطاقة)", existing?.cvv ?: "",
+        fCvv = field(root, "CVV (الأرقام خلف البطاقة)", initial?.cvv ?: "",
             InputType.TYPE_CLASS_NUMBER)
-        fIssuer = field(root, "الجهة / المصرف", existing?.issuer ?: "",
+        fIssuer = field(root, "الجهة / المصرف", initial?.issuer ?: "",
             InputType.TYPE_CLASS_TEXT)
-        fUid = field(root, "معرّف NFC (UID)", existing?.uid ?: "",
+        fUid = field(root, "معرّف NFC (UID)", initial?.uid ?: "",
             InputType.TYPE_CLASS_TEXT)
-        fNotes = field(root, "ملاحظات", existing?.notes ?: "",
+        fNotes = field(root, "ملاحظات", initial?.notes ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
 
         root.addView(button("حفظ") { saveFromForm(existing) })
@@ -424,8 +460,10 @@ class MainActivity : Activity() {
             if (existing == null) showList() else showDetail(existing)
         })
 
+        if (statusMessage != null) status.text = statusMessage
         setContentView(scroll(root))
         enableReaderMode()
+        if (prefill != null && (initial?.pin ?: "").isBlank()) fPin?.requestFocus()
     }
 
     private fun saveFromForm(existing: CardItem?) {
@@ -454,15 +492,24 @@ class MainActivity : Activity() {
     }
 
     // ---------- NFC ----------
+    // Tapping a card against the phone is the main way in: closed, the
+    // manifest intent filters open the app on that card; open, reader
+    // mode catches the tap on any screen. Either way the card is read
+    // at once, matched against the saved cards by number or UID, and
+    // shown with its number and PIN straight away — but only after
+    // the device lock opens. The PIN itself is never read from the
+    // card (NFC never exposes it); it comes from the one manual entry
+    // saved earlier. An unknown card opens the add form prefilled.
 
     private fun enableReaderMode() {
         val adapter = nfcAdapter ?: return
-        if (!adapter.isEnabled || fName == null) return
+        if (!adapter.isEnabled) return
         val flags = NfcAdapter.FLAG_READER_NFC_A or
             NfcAdapter.FLAG_READER_NFC_B or
             NfcAdapter.FLAG_READER_NFC_F or
             NfcAdapter.FLAG_READER_NFC_V or
-            NfcAdapter.FLAG_READER_NFC_BARCODE
+            NfcAdapter.FLAG_READER_NFC_BARCODE or
+            NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
         try {
             adapter.enableReaderMode(this, { tag: Tag -> onTag(tag) }, flags, null)
         } catch (e: Exception) {
@@ -478,32 +525,167 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Returns true when the intent carried an NFC tag. */
+    private fun handleNfcIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val action = intent.action
+        if (action != NfcAdapter.ACTION_TECH_DISCOVERED &&
+            action != NfcAdapter.ACTION_TAG_DISCOVERED &&
+            action != NfcAdapter.ACTION_NDEF_DISCOVERED
+        ) return false
+        val tag: Tag? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
+        }
+        if (tag == null) return false
+        readTagAsync(tag)
+        return true
+    }
+
+    private fun readTagAsync(tag: Tag) {
+        if (readingNfcIntent) return
+        readingNfcIntent = true
+        Thread {
+            val result = NfcCardReader.read(tag)
+            pendingNfcResult = result
+            readingNfcIntent = false
+            runOnUiThread {
+                if (unlocked) routePendingNfc()
+                // Still locked: routeAfterUnlock picks it up.
+            }
+        }.start()
+    }
+
+    private fun routeAfterUnlock() {
+        if (!routePendingNfc()) showList()
+    }
+
+    /** Routes a tapped card. False when there is nothing to route. */
+    private fun routePendingNfc(): Boolean {
+        val result = pendingNfcResult ?: return false
+        if (!unlocked) return false
+        pendingNfcResult = null
+        openTappedCard(result)
+        return true
+    }
+
+    private fun openTappedCard(result: NfcResult) {
+        val saved = matchSavedCard(result)
+        if (saved != null) {
+            enrichSavedCard(saved, result)
+            showDetail(saved, revealImmediately = true)
+            return
+        }
+        val prefill = CardItem(
+            name = result.issuer,
+            type = if (result.isBankCard) CardItem.TYPE_BANK else CardItem.TYPE_OTHER,
+            number = result.number,
+            holder = result.holder,
+            expiry = result.expiry,
+            issuer = result.issuer,
+            notes = result.notes,
+            uid = result.uid
+        )
+        showEdit(
+            null,
+            prefill = prefill,
+            statusMessage = result.message +
+                "\nهاي البطاقة بعدها مو محفوظة. كمّل رمزها السري يدوياً مرة وحدة " +
+                "واضغط حفظ، والمرة الجاية مجرد تقرّبها من الهاتف تطلع أرقامها ورمزها مباشرة."
+        )
+    }
+
+    private fun matchSavedCard(result: NfcResult): CardItem? {
+        val number = result.number.filter { it.isDigit() }
+        if (number.isNotEmpty()) {
+            cards.firstOrNull { it.number.filter { c -> c.isDigit() } == number }
+                ?.let { return it }
+        }
+        val uid = result.uid.filter { it.isLetterOrDigit() }
+        if (uid.isNotEmpty()) {
+            cards.firstOrNull {
+                it.uid.filter { c -> c.isLetterOrDigit() }
+                    .equals(uid, ignoreCase = true)
+            }?.let { return it }
+        }
+        return null
+    }
+
+    /** Fill blank saved fields from what NFC just read, so matching
+     *  keeps working even if the bank later hides the number. */
+    private fun enrichSavedCard(card: CardItem, result: NfcResult) {
+        var changed = false
+        if (card.uid.isBlank() && result.uid.isNotEmpty()) {
+            card.uid = result.uid; changed = true
+        }
+        if (card.number.isBlank() && result.number.isNotEmpty()) {
+            card.number = result.number; changed = true
+        }
+        if (card.holder.isBlank() && result.holder.isNotEmpty()) {
+            card.holder = result.holder; changed = true
+        }
+        if (card.expiry.isBlank() && result.expiry.isNotEmpty()) {
+            card.expiry = result.expiry; changed = true
+        }
+        if (card.issuer.isBlank() && result.issuer.isNotEmpty()) {
+            card.issuer = result.issuer; changed = true
+        }
+        if (changed) store.save(cards)
+    }
+
+    /** Reader-mode tap while the app is in front, on any screen. */
     private fun onTag(tag: Tag) {
         val result = NfcCardReader.read(tag)
         runOnUiThread {
-            if (fName == null) return@runOnUiThread // left the edit screen
-            if (result.number.isNotEmpty()) fNumber?.setText(result.number)
-            if (result.holder.isNotEmpty()) fHolder?.setText(result.holder)
-            if (result.expiry.isNotEmpty()) fExpiry?.setText(result.expiry)
-            if (result.issuer.isNotEmpty()) fIssuer?.setText(result.issuer)
-            if (result.uid.isNotEmpty()) fUid?.setText(result.uid)
-            if (result.notes.isNotEmpty()) {
-                val current = fNotes?.text?.toString() ?: ""
-                if (!current.contains(result.notes)) {
-                    fNotes?.setText(
-                        if (current.isBlank()) result.notes
-                        else current + "\n" + result.notes
-                    )
+            if (!unlocked) {
+                pendingNfcResult = result
+                if (!expectingUnlock) {
+                    showLock()
+                    requestUnlock()
                 }
+                return@runOnUiThread
             }
-            if (result.isBankCard) {
-                fType?.setSelection(CardItem.TYPES.indexOf(CardItem.TYPE_BANK))
+            val saved = matchSavedCard(result)
+            when {
+                // On the add/edit form, an unknown card (or the very
+                // card being edited) fills the form as before, so no
+                // typed entry is lost.
+                screen == "edit" && (saved == null || saved.id == editingId) ->
+                    fillFormFromNfc(result)
+                saved != null -> {
+                    enrichSavedCard(saved, result)
+                    showDetail(saved, revealImmediately = true)
+                }
+                else -> openTappedCard(result)
             }
-            if ((fName?.text?.toString() ?: "").isBlank() && result.issuer.isNotEmpty()) {
-                fName?.setText(result.issuer)
-            }
-            nfcStatus?.text = result.message
         }
+    }
+
+    private fun fillFormFromNfc(result: NfcResult) {
+        if (fName == null) return
+        if (result.number.isNotEmpty()) fNumber?.setText(result.number)
+        if (result.holder.isNotEmpty()) fHolder?.setText(result.holder)
+        if (result.expiry.isNotEmpty()) fExpiry?.setText(result.expiry)
+        if (result.issuer.isNotEmpty()) fIssuer?.setText(result.issuer)
+        if (result.uid.isNotEmpty()) fUid?.setText(result.uid)
+        if (result.notes.isNotEmpty()) {
+            val current = fNotes?.text?.toString() ?: ""
+            if (!current.contains(result.notes)) {
+                fNotes?.setText(
+                    if (current.isBlank()) result.notes
+                    else current + "\n" + result.notes
+                )
+            }
+        }
+        if (result.isBankCard) {
+            fType?.setSelection(CardItem.TYPES.indexOf(CardItem.TYPE_BANK))
+        }
+        if ((fName?.text?.toString() ?: "").isBlank() && result.issuer.isNotEmpty()) {
+            fName?.setText(result.issuer)
+        }
+        nfcStatus?.text = result.message
     }
 
 
@@ -896,7 +1078,7 @@ class MainActivity : Activity() {
         pendingInstall = true
         expectingExternal = true
         setUpdateStatus(
-            "حتى يثبّت التحديث، اسمح لبطايفي بتثبيت التطبيقات من الشاشة اللي راح تفتح، وبعدها ارجع هنا."
+            "حتى يثبّت التحديث، اسمح لبطايقي بتثبيت التطبيقات من الشاشة اللي راح تفتح، وبعدها ارجع هنا."
         )
         try {
             startActivity(
@@ -910,7 +1092,7 @@ class MainActivity : Activity() {
             expectingExternal = false
             Toast.makeText(
                 this,
-                "افتح الإعدادات ← التطبيقات ← بطايفي ← تثبيت تطبيقات غير معروفة ← سماح، وبعدها اضغط «تثبيت التحديث» مرة ثانية.",
+                "افتح الإعدادات ← التطبيقات ← بطايقي ← تثبيت تطبيقات غير معروفة ← سماح، وبعدها اضغط «تثبيت التحديث» مرة ثانية.",
                 Toast.LENGTH_LONG
             ).show()
         }
