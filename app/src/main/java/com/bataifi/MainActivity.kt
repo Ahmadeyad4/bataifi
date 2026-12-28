@@ -9,10 +9,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.nfc.NfcAdapter
+import android.net.Uri
 import android.nfc.Tag
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -22,10 +25,16 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 
 class MainActivity : Activity() {
 
@@ -53,6 +62,25 @@ class MainActivity : Activity() {
     private var fUid: EditText? = null
     private var nfcStatus: TextView? = null
 
+    // In-app update state. The partial download lives in filesDir so
+    // pause/resume survives closing the app.
+    private var updateStatusView: TextView? = null
+    private var updateProgressView: ProgressBar? = null
+    private var checkUpdateBtn: Button? = null
+    private var downloadUpdateBtn: Button? = null
+    private var pauseUpdateBtn: Button? = null
+    private var installUpdateBtn: Button? = null
+    private var latestTag: String? = null
+    private var latestNumber = 0L
+    private var latestApkUrl: String? = null
+    private var latestApkSize = -1L
+    @Volatile private var downloading = false
+    @Volatile private var pauseRequested = false
+    @Volatile private var downloadConn: HttpURLConnection? = null
+    private var checkingUpdate = false
+    private var pendingInstall = false
+    private var expectingExternal = false
+
     private val hideHandler = Handler(Looper.getMainLooper())
     private var hideRunnable: Runnable? = null
 
@@ -71,6 +99,21 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (expectingExternal) {
+            // Back from the system installer or the install-permission
+            // settings: stay unlocked, and continue a pending install.
+            expectingExternal = false
+            if (pendingInstall && canInstallPackages()) {
+                pendingInstall = false
+                openInstaller()
+            } else if (pendingInstall) {
+                setUpdateStatus(
+                    "بعد ما انسمح لبطايفي بتثبيت التطبيقات. اضغط «تثبيت التحديث» واسمح له من الشاشة اللي تفتح."
+                )
+            }
+            refreshUpdateButtons()
+            return
+        }
         if (!unlocked && !expectingUnlock) {
             showLock()
             requestUnlock()
@@ -82,7 +125,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         disableReaderMode()
-        if (!expectingUnlock) {
+        if (!expectingUnlock && !expectingExternal) {
             // Coming back from the background asks for the device lock again.
             unlocked = false
             cancelPendingHide()
@@ -196,6 +239,7 @@ class MainActivity : Activity() {
         } else {
             for (card in cards) root.addView(cardRow(card))
         }
+        addUpdateSection(root)
         setContentView(scroll(root))
     }
 
@@ -462,6 +506,437 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // ---------- in-app updates ----------
+    // Checks GitHub releases for Ahmadeyad4/bataifi and downloads the
+    // new Bataifi.apk inside the app, with real pause/resume: the
+    // partial file stays in filesDir and resume sends a Range request
+    // continuing from the saved byte count. Internet is used only for
+    // this; card data never leaves the device. The serial number
+    // (versionCode) grows with every release and the signing key is
+    // fixed, so the update installs over the old version, no uninstall,
+    // and saved cards stay.
+
+    private fun installedVersionCode(): Long = try {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+    } catch (e: Exception) {
+        0L
+    }
+
+    private fun installedVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    } catch (e: Exception) {
+        ""
+    }
+
+    private fun updateDir(): File = File(filesDir, "updates").apply { mkdirs() }
+
+    private fun partialFile(number: Long): File =
+        File(updateDir(), "Bataifi-v$number.apk.part")
+
+    private fun completeFile(number: Long): File =
+        File(updateDir(), "Bataifi-v$number.apk")
+
+    private fun updatePrefs() = getSharedPreferences("bataifi_updates", Context.MODE_PRIVATE)
+
+    private fun addUpdateSection(root: LinearLayout) {
+        root.addView(text("🔄 التحديثات", 20f, bold = true).apply {
+            setPadding(0, dp(28), 0, dp(4))
+        })
+        root.addView(text(
+            "الرقم التسلسلي الحالي: v${installedVersionName()} " +
+                "(تسلسلي ${installedVersionCode()})",
+            15f
+        ))
+        root.addView(text(
+            "الإنترنت يُستخدم بس لفحص وتنزيل التحديثات من GitHub، " +
+                "وبطاقاتك ما تغادر هذا الهاتف أبداً. التحديث يثبت فوق " +
+                "النسخة الحالية بدون حذف وبدون ما تضيع بطاقاتك.",
+            13f
+        ).apply {
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(4), 0, 0)
+        })
+        val status = text("", 15f).apply {
+            setTextColor(TEAL)
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        updateStatusView = status
+        root.addView(status)
+        val progress = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        updateProgressView = progress
+        root.addView(progress)
+        checkUpdateBtn = button("التحقق من التحديثات") { checkForUpdate() }
+        root.addView(checkUpdateBtn)
+        downloadUpdateBtn = button("تنزيل التحديث") { startDownload() }
+        root.addView(downloadUpdateBtn)
+        pauseUpdateBtn = button("إيقاف مؤقت") { pauseDownload() }
+        root.addView(pauseUpdateBtn)
+        installUpdateBtn = button("تثبيت التحديث") { installDownloadedUpdate() }
+        root.addView(installUpdateBtn)
+        restoreSavedUpdate()
+        refreshUpdateButtons()
+    }
+
+    /** After reopening the app, surface a saved partial/complete download. */
+    private fun restoreSavedUpdate() {
+        if (latestTag != null) return
+        val prefs = updatePrefs()
+        val number = prefs.getLong("number", 0L)
+        if (number <= installedVersionCode()) return
+        val tag = prefs.getString("tag", null) ?: return
+        val url = prefs.getString("url", null) ?: return
+        latestTag = tag
+        latestNumber = number
+        latestApkUrl = url
+        latestApkSize = prefs.getLong("size", -1L)
+        val complete = completeFile(number)
+        val partial = partialFile(number)
+        when {
+            complete.exists() && complete.length() > 0 ->
+                setUpdateStatus("التحديث $tag منزّل وجاهز. اضغط «تثبيت التحديث».")
+            partial.exists() && partial.length() > 0 ->
+                setUpdateStatus(
+                    "عندك تنزيل موقّف للتحديث $tag (${percentOf(partial.length())}٪). " +
+                        "اضغط «استمرار التنزيل» ويكمل من حيث وقف."
+                )
+            else ->
+                setUpdateStatus("اكو تحديث جديد: $tag (رقمك التسلسلي الحالي ${installedVersionCode()})")
+        }
+    }
+
+    private fun percentOf(done: Long): Int =
+        if (latestApkSize > 0) (done * 100 / latestApkSize).toInt().coerceIn(0, 100) else 0
+
+    private fun setUpdateStatus(s: String) {
+        updateStatusView?.apply {
+            text = s
+            visibility = View.VISIBLE
+        }
+    }
+
+    private fun refreshUpdateButtons() {
+        val number = latestNumber
+        val hasUpdate = latestApkUrl != null && number > installedVersionCode()
+        val complete = hasUpdate && completeFile(number).let { it.exists() && it.length() > 0 }
+        val partialBytes = if (hasUpdate) partialFile(number).length() else 0L
+        checkUpdateBtn?.isEnabled = !checkingUpdate && !downloading
+        downloadUpdateBtn?.apply {
+            visibility = if (hasUpdate && !complete && !downloading) View.VISIBLE else View.GONE
+            text = if (partialBytes > 0) "استمرار التنزيل" else "تنزيل التحديث"
+        }
+        pauseUpdateBtn?.visibility = if (downloading) View.VISIBLE else View.GONE
+        installUpdateBtn?.visibility = if (complete && !downloading) View.VISIBLE else View.GONE
+        updateProgressView?.apply {
+            when {
+                downloading -> {
+                    visibility = View.VISIBLE
+                    progress = percentOf(partialBytes)
+                }
+                hasUpdate && !complete && partialBytes > 0 -> {
+                    visibility = View.VISIBLE
+                    progress = percentOf(partialBytes)
+                }
+                else -> visibility = View.GONE
+            }
+        }
+    }
+
+    private fun checkForUpdate() {
+        if (checkingUpdate || downloading) return
+        checkingUpdate = true
+        refreshUpdateButtons()
+        setUpdateStatus("دا أفحص أكو تحديث جديد…")
+        Thread {
+            try {
+                val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 15000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "Bataifi")
+                }
+                if (conn.responseCode != 200) throw Exception("HTTP " + conn.responseCode)
+                val json = conn.inputStream.bufferedReader().use { it.readText() }
+                val release = JSONObject(json)
+                val tag = release.optString("tag_name")
+                var apkUrl: String? = null
+                var apkSize = -1L
+                val assets = release.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(i)
+                        if (asset.optString("name") == "Bataifi.apk") {
+                            apkUrl = asset.optString("browser_download_url")
+                            apkSize = asset.optLong("size", -1L)
+                            break
+                        }
+                    }
+                }
+                val number = tag.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                val current = installedVersionCode()
+                runOnUiThread {
+                    checkingUpdate = false
+                    when {
+                        apkUrl == null ->
+                            setUpdateStatus("ما لكيت ملف التثبيت بالإصدار الأخير، جرّب بعد شوية.")
+                        number > current -> {
+                            if (number != latestNumber) {
+                                // A different release than any saved partial:
+                                // old partials are useless, drop them.
+                                updateDir().listFiles()?.forEach { f ->
+                                    if (f.name != partialFile(number).name &&
+                                        f.name != completeFile(number).name
+                                    ) f.delete()
+                                }
+                            }
+                            latestTag = tag
+                            latestNumber = number
+                            latestApkUrl = apkUrl
+                            latestApkSize = apkSize
+                            updatePrefs().edit()
+                                .putString("tag", tag)
+                                .putLong("number", number)
+                                .putString("url", apkUrl)
+                                .putLong("size", apkSize)
+                                .apply()
+                            val complete = completeFile(number)
+                            val partial = partialFile(number)
+                            when {
+                                complete.exists() && complete.length() > 0 ->
+                                    setUpdateStatus("التحديث $tag منزّل وجاهز. اضغط «تثبيت التحديث».")
+                                partial.exists() && partial.length() > 0 ->
+                                    setUpdateStatus(
+                                        "اكو تحديث جديد: $tag، وعندك جزء منزّل منه " +
+                                            "(${percentOf(partial.length())}٪). اضغط «استمرار التنزيل»."
+                                    )
+                                else ->
+                                    setUpdateStatus(
+                                        "اكو تحديث جديد: $tag (رقمك التسلسلي الحالي $current). " +
+                                            "اضغط «تنزيل التحديث»."
+                                    )
+                            }
+                        }
+                        else -> {
+                            latestTag = null
+                            latestNumber = 0L
+                            latestApkUrl = null
+                            setUpdateStatus("أنت على أحدث إصدار ✓ (الرقم التسلسلي $current)")
+                        }
+                    }
+                    refreshUpdateButtons()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    checkingUpdate = false
+                    setUpdateStatus("ما كدرت أفحص التحديث. تأكد أكو إنترنت وجرّب مرة ثانية.")
+                    refreshUpdateButtons()
+                }
+            }
+        }.start()
+    }
+
+    private fun startDownload() {
+        val url = latestApkUrl ?: return
+        val number = latestNumber
+        if (downloading || number <= 0L) return
+        downloading = true
+        pauseRequested = false
+        refreshUpdateButtons()
+        Thread {
+            val partial = partialFile(number)
+            var done = if (partial.exists()) partial.length() else 0L
+            try {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "Bataifi")
+                    if (done > 0) setRequestProperty("Range", "bytes=$done-")
+                }
+                downloadConn = conn
+                val code = conn.responseCode
+                when {
+                    code == 206 -> Unit // resuming from the saved byte count
+                    code == 200 -> done = 0L // server ignored Range: start over
+                    code == 416 && latestApkSize > 0 && done >= latestApkSize -> {
+                        finishDownload(number)
+                        return@Thread
+                    }
+                    else -> throw Exception("HTTP $code")
+                }
+                val total = when {
+                    latestApkSize > 0 -> latestApkSize
+                    code == 206 && conn.contentLengthLong > 0 -> done + conn.contentLengthLong
+                    else -> conn.contentLengthLong
+                }
+                if (total > 0) latestApkSize = total
+                runOnUiThread {
+                    setUpdateStatus(
+                        "دا أنزّل التحديث ${latestTag ?: ""}… ${percentOf(done)}٪"
+                    )
+                    refreshUpdateButtons()
+                }
+                conn.inputStream.use { input ->
+                    FileOutputStream(partial, done > 0).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            if (pauseRequested) {
+                                output.flush()
+                                runOnUiThread {
+                                    downloading = false
+                                    setUpdateStatus(
+                                        "توقف التنزيل مؤقتاً عند ${percentOf(done)}٪. " +
+                                            "الجزء المنزّل محفوظ، واضغط «استمرار التنزيل» متى ما تريد."
+                                    )
+                                    refreshUpdateButtons()
+                                }
+                                return@Thread
+                            }
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            done += read
+                            val snapshot = done
+                            runOnUiThread {
+                                updateProgressView?.progress = percentOf(snapshot)
+                                setUpdateStatus(
+                                    "دا أنزّل التحديث ${latestTag ?: ""}… ${percentOf(snapshot)}٪"
+                                )
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (total > 0 && done != total) {
+                    // Connection dropped mid-download: keep the partial.
+                    runOnUiThread {
+                        downloading = false
+                        setUpdateStatus(
+                            "انقطع التنزيل عند ${percentOf(done)}٪. الجزء المنزّل محفوظ، " +
+                                "تأكد من النت واضغط «استمرار التنزيل» ويكمل من حيث وقف."
+                        )
+                        refreshUpdateButtons()
+                    }
+                    return@Thread
+                }
+                finishDownload(number)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    downloading = false
+                    val saved = if (partial.exists()) partial.length() else 0L
+                    setUpdateStatus(
+                        if (pauseRequested)
+                            "توقف التنزيل مؤقتاً عند ${percentOf(saved)}٪. " +
+                                "الجزء المنزّل محفوظ، واضغط «استمرار التنزيل» متى ما تريد."
+                        else if (saved > 0)
+                            "انقطع التنزيل عند ${percentOf(saved)}٪. الجزء المنزّل محفوظ، " +
+                                "تأكد من النت واضغط «استمرار التنزيل» ويكمل من حيث وقف."
+                        else
+                            "ما بدأ التنزيل. تأكد أكو إنترنت وجرّب مرة ثانية."
+                    )
+                    refreshUpdateButtons()
+                }
+            }
+        }.start()
+    }
+
+    private fun finishDownload(number: Long) {
+        val partial = partialFile(number)
+        val complete = completeFile(number)
+        if (complete.exists()) complete.delete()
+        if (!partial.renameTo(complete)) {
+            partial.copyTo(complete, overwrite = true)
+            partial.delete()
+        }
+        runOnUiThread {
+            downloading = false
+            setUpdateStatus(
+                "نزل التحديث ${latestTag ?: ""} كاملاً ✓ اضغط «تثبيت التحديث»، " +
+                    "يثبت فوق النسخة الحالية بدون حذف وبطاقاتك تبقى."
+            )
+            refreshUpdateButtons()
+        }
+    }
+
+    private fun pauseDownload() {
+        if (!downloading) return
+        pauseRequested = true
+        setUpdateStatus("دا أوقف التنزيل…")
+        // Unblock a stalled read so the pause takes effect at once;
+        // the partial file keeps every byte already written.
+        try {
+            downloadConn?.disconnect()
+        } catch (e: Exception) {
+            // ignore
+        }
+    }
+
+    private fun canInstallPackages(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            packageManager.canRequestPackageInstalls()
+
+    private fun installDownloadedUpdate() {
+        if (canInstallPackages()) {
+            openInstaller()
+            return
+        }
+        // One-time allowance for this app to install packages: explain,
+        // open that exact settings screen, onResume continues.
+        pendingInstall = true
+        expectingExternal = true
+        setUpdateStatus(
+            "حتى يثبّت التحديث، اسمح لبطايفي بتثبيت التطبيقات من الشاشة اللي راح تفتح، وبعدها ارجع هنا."
+        )
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) {
+            pendingInstall = false
+            expectingExternal = false
+            Toast.makeText(
+                this,
+                "افتح الإعدادات ← التطبيقات ← بطايفي ← تثبيت تطبيقات غير معروفة ← سماح، وبعدها اضغط «تثبيت التحديث» مرة ثانية.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun openInstaller() {
+        val file = completeFile(latestNumber)
+        if (!file.exists() || file.length() == 0L) {
+            setUpdateStatus("ملف التحديث ما موجود، اضغط «التحقق من التحديثات» ونزّله من جديد.")
+            refreshUpdateButtons()
+            return
+        }
+        try {
+            expectingExternal = true
+            val uri = Uri.parse("content://com.bataifi.updateprovider/${file.name}")
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            expectingExternal = false
+            Toast.makeText(this, "ما كدرت أفتح التثبيت: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     // ---------- small UI helpers ----------
 
     private fun clearEditRefs() {
@@ -548,6 +1023,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_UNLOCK = 1001
+        private const val LATEST_RELEASE_API =
+            "https://api.github.com/repos/Ahmadeyad4/bataifi/releases/latest"
         private const val REVEAL_MS = 30_000L
         private val TEAL = Color.rgb(14, 90, 90)
     }

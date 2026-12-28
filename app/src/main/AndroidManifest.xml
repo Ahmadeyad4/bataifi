@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- NFC only, to read a card held against the phone.
-         No INTERNET permission on purpose: cards never leave the device. -->
+    <!-- NFC, to read a card held against the phone. -->
     <uses-permission android:name="android.permission.NFC" />
+    <!-- Internet is only for checking/downloading app updates from
+         GitHub inside the app. Card data never leaves the device. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Lets the app open the system installer for a downloaded update. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature
         android:name="android.hardware.nfc"
         android:required="false" />
@@ -26,5 +30,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <provider
+            android:name=".UpdateProvider"
+            android:authorities="com.bataifi.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
